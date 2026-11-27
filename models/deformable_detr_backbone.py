@@ -19,7 +19,7 @@ from torch import nn
 from torchvision.models._utils import IntermediateLayerGetter
 from typing import Dict, List
 
-from .utils import NestedTensor, is_main_process
+from .utils import NestedTensor
 from .position_encoding_2D import build_position_encoding
 
 
@@ -96,11 +96,12 @@ class Backbone(BackboneBase):
     def __init__(self, name: str,
                  train_backbone: bool,
                  return_interm_layers: bool,
-                 dilation: bool):
+                 dilation: bool,
+                 pretrained: bool = True):
         norm_layer = FrozenBatchNorm2d
         backbone = getattr(torchvision.models, name)(
             replace_stride_with_dilation=[False, False, dilation],
-            pretrained=is_main_process(), norm_layer=norm_layer)
+            weights='IMAGENET1K_V1' if pretrained else None, norm_layer=norm_layer)
         assert name not in ('resnet18', 'resnet34'), "number of channels are hard coded"
         super().__init__(backbone, train_backbone, return_interm_layers)
         if dilation:
@@ -132,8 +133,8 @@ def build_backbone(config):
     train_backbone = float(config.MODEL.ENCODER.LR_BACKBONE) > 0
     return_interm_layers = config.MODEL.ENCODER.MASKS or (config.MODEL.ENCODER.NUM_FEATURE_LEVELS > 1)
     backbone = Backbone(
-        config.MODEL.ENCODER.BACKBONE, train_backbone, return_interm_layers, 
-        config.MODEL.ENCODER.DILATION
+        config.MODEL.ENCODER.BACKBONE, train_backbone, return_interm_layers,
+        config.MODEL.ENCODER.DILATION, pretrained=config.MODEL.ENCODER.PRETRAINED
     )
     model = Joiner(backbone, position_embedding)
     return model

@@ -1,0 +1,97 @@
+# Relationformer on PID2Graph patches (Stuermer et al., arXiv:2411.13929).
+# Values marked "paper" come from Table A1 / Section III of the paper.
+
+DATA:
+  DIM: 2
+  ROOT: ./data/pid2graph_patches   # output of preprocess.py
+  BATCH_SIZE: 20                    # paper; per GPU, can be overwritten with -b
+  NUM_WORKERS: 8
+  SEED: 42
+  TRAIN_SUBSETS: []                 # restrict training patches to these subsets ([] = all)
+
+AUGMENT:                            # paper: small rotations, 90 deg rotations, flips,
+  ENABLED: True                     # brightness/contrast, random scaling, blurring
+  FLIP_PROB: 0.5
+  ROT90: True
+  MAX_ANGLE: 3.0                    # degrees
+  SCALE: [0.8, 1.0]                 # only zoom out, so that no node leaves the patch
+  BRIGHTNESS: 0.2
+  CONTRAST: 0.2
+  BLUR_PROB: 0.2
+  BLUR_RADIUS: [0.3, 1.0]
+
+MODEL:
+  NUM_OBJ_CLS: 10                   # 7 symbols + connector, crossing, border_node
+  NUM_REL_CLS: 2                    # solid, non-solid
+  DEFORM_ATTN_IMPL: auto            # auto | cuda (compiled models/ops) | pytorch
+  ENCODER:
+    HIDDEN_DIM: 512
+    POSITION_EMBEDDING: sine
+    LR_BACKBONE: 3e-5
+    NUM_FEATURE_LEVELS: 3
+    BACKBONE: resnet101             # paper
+    PRETRAINED: True                # ImageNet weights from torchvision
+    MASKS: False
+    DILATION: False
+  DECODER:
+    HIDDEN_DIM: 512
+    NHEADS: 8
+    ENC_LAYERS: 6
+    DEC_LAYERS: 6
+    DIM_FEEDFORWARD: 2048
+    DROPOUT: 0.1
+    ACTIVATION: relu
+    NUM_FEATURE_LEVELS: 4
+    DEC_N_POINTS: 4
+    ENC_N_POINTS: 4
+    NUM_QUERIES: 401                # paper: 400 object tokens + 1 relation token
+    TWO_STAGE: False
+    INTERMEDIATE: True
+    AUX_LOSS: True
+    WITH_BOX_REFINE: True
+    ADD_EMB_REL: True               # class logits and box appended to the object tokens
+    DROPOUT_REL: True
+    NORM_REL_EMB: True
+
+TRAIN:
+  EPOCHS: 80                        # paper
+  LR: 1e-4                          # paper
+  LR_BACKBONE: 3e-5                 # paper
+  WEIGHT_DECAY: 1e-4
+  LR_DROP: 60                       # StepLR step (epochs)
+  CLIP_MAX_NORM: 0.1
+  AMP: ''                           # '' (fp32) | bf16 | fp16
+  PRETRAIN: ''                      # checkpoint to fine-tune from (model weights only)
+  SAVE_PATH: ./trained_weights
+  VAL_INTERVAL: 1
+  LOG_INTERVAL: 50
+  # matcher
+  COST_CLASS: 3
+  COST_BBOX: 2
+  COST_GIOU: 3
+  # loss
+  EOS_COEF: 0.1                     # weight of the "no object" class
+  FG_EDGE_PER_IMG: 60               # sampled annotated edges per patch (both directions are used)
+  BG_EDGE_PER_IMG: 180              # sampled non-adjacent pairs per patch
+  W_BBOX: 2.0                       # paper: 2, 2, 1, 4, 3
+  W_CLASS: 2.0
+  W_CARD: 1.0                       # logging only, no gradient
+  W_NODE: 4.0
+  W_EDGE: 3.0
+
+EVAL:
+  NODE_THRESH: 0.0                  # nodes: argmax != "no object" and score >= NODE_THRESH
+  EDGE_THRESH: 0.5                  # edges: 1 - p(no edge) >= EDGE_THRESH
+  MAX_EDGES: 1000                   # most confident edges kept per patch (GT patches have < 200)
+  IOU_THRESH: 0.5                   # paper
+
+STITCH:
+  ALPHA: 0.4                        # paper: confidence decay near the patch border
+  SCORE_THRESH: 0.3
+  NMS_IOU: 0.8                      # "high" threshold
+  WBF_IOU: 0.55                     # "lower" threshold
+  MIN_MATCH_SIZE: 28                # plan px; small boxes are enlarged only to compute NMS/WBF IoU
+  REMOVE_ISOLATED: True
+
+log:
+  exp_name: pid2graph

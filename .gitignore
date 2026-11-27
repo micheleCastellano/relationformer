@@ -8,3 +8,4 @@
 *trained_weights
 *models/ops/*
 output/
+.venv/

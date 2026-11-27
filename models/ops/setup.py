@@ -33,7 +33,7 @@ def get_extensions():
     extra_compile_args = {"cxx": []}
     define_macros = []
 
-    if torch.cuda.is_available() and CUDA_HOME is not None:
+    if (torch.cuda.is_available() or os.environ.get("FORCE_CUDA") == "1") and CUDA_HOME is not None:
         extension = CUDAExtension
         sources += source_cuda
         define_macros += [("WITH_CUDA", None)]
@@ -43,6 +43,10 @@ def get_extensions():
             "-D__CUDA_NO_HALF_CONVERSIONS__",
             "-D__CUDA_NO_HALF2_OPERATORS__",
         ]
+        if os.name == "nt":
+            # CUDA >= 13 (CCCL) requires MSVC's standard-conforming preprocessor
+            extra_compile_args["cxx"] += ["/Zc:preprocessor"]
+            extra_compile_args["nvcc"] += ["-Xcompiler", "/Zc:preprocessor"]
     else:
         raise NotImplementedError('Cuda is not availabel')
 

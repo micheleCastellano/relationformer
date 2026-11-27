@@ -15,7 +15,10 @@ import torch.nn.functional as F
 from torch.autograd import Function
 from torch.autograd.function import once_differentiable
 
-import MultiScaleDeformableAttention as MSDA
+try:
+    import MultiScaleDeformableAttention as MSDA
+except ImportError:  # compiled extension not available: only the PyTorch implementation can be used
+    MSDA = None
 
 
 class MSDeformAttnFunction(Function):

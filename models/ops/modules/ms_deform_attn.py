@@ -18,7 +18,20 @@ from torch import nn
 import torch.nn.functional as F
 from torch.nn.init import xavier_uniform_, constant_
 
-from ..functions import MSDeformAttnFunction
+from ..functions import MSDA, MSDeformAttnFunction, ms_deform_attn_core_pytorch
+
+# 'cuda': compiled extension (models/ops/setup.py), 'pytorch': grid_sample implementation,
+# 'auto': compiled extension when available.
+_IMPL = 'auto'
+
+
+def set_deform_attn_impl(impl):
+    global _IMPL
+    if impl not in ('auto', 'cuda', 'pytorch'):
+        raise ValueError(f'unknown deformable attention implementation {impl!r}')
+    if impl == 'cuda' and MSDA is None:
+        raise ImportError('MultiScaleDeformableAttention is not compiled: run `python setup.py install` in models/ops')
+    _IMPL = impl
 
 
 def _is_power_of_2(n):
@@ -76,7 +89,7 @@ class MSDeformAttn(nn.Module):
         constant_(self.output_proj.bias.data, 0.)
 
     def forward(self, query, reference_points, input_flatten, input_spatial_shapes, input_level_start_index, input_padding_mask=None):
-        """
+        r"""
         :param query                       (N, Length_{query}, C)
         :param reference_points            (N, Length_{query}, n_levels, 2), range in [0, 1], top-left (0,0), bottom-right (1, 1), including padding area
                                         or (N, Length_{query}, n_levels, 4), add additional (w, h) to form reference boxes
@@ -109,7 +122,15 @@ class MSDeformAttn(nn.Module):
         else:
             raise ValueError(
                 'Last dim of reference_points must be 2 or 4, but get {} instead.'.format(reference_points.shape[-1]))
-        output = MSDeformAttnFunction.apply(
-            value, input_spatial_shapes, input_level_start_index, sampling_locations, attention_weights, self.im2col_step)
+        # the sampling is always computed in fp32 (the CUDA kernel has no half precision support)
+        use_cuda_op = _IMPL != 'pytorch' and MSDA is not None and value.is_cuda
+        with torch.autocast(device_type=value.device.type, enabled=False):
+            value, sampling_locations, attention_weights = \
+                value.float(), sampling_locations.float(), attention_weights.float()
+            if use_cuda_op:
+                output = MSDeformAttnFunction.apply(value, input_spatial_shapes, input_level_start_index,
+                                                    sampling_locations, attention_weights, self.im2col_step)
+            else:
+                output = ms_deform_attn_core_pytorch(value, input_spatial_shapes, sampling_locations, attention_weights)
         output = self.output_proj(output)
         return output

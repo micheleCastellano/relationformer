@@ -1,292 +1,192 @@
-from argparse import ArgumentParser
+"""Training of the Relationformer on PID2Graph patches.
+
+Single GPU::
+
+    python train.py --config configs/pid2graph.yaml --exp-name run1
+
+Multi GPU (one node)::
+
+    torchrun --nproc_per_node 4 train.py --config configs/pid2graph.yaml --exp-name run1
+
+Fine-tuning from a previous run (paper: pre-training on synthetic plans, then fine-tuning)::
+
+    python train.py --config configs/pid2graph.yaml --exp-name ft --pretrain trained_weights/runs/run1/best.pt
+"""
+import argparse
 import os
-from urllib.parse import _NetlocResultMixinStr
-import yaml
-import sys
-import json
-from shutil import copyfile
+import random
+
 import numpy as np
-import logging
-import pdb
 import torch
-import torch.nn as nn
+import yaml
+from torch.utils.data import DataLoader, DistributedSampler, RandomSampler, SequentialSampler, Subset
 from torch.utils.tensorboard import SummaryWriter
-from monai.data import DataLoader, DistributedSampler
-from dataset_scene import build_scene_graph_data
-from utils import image_graph_collate_scene_graph
-from trainer import build_trainer
-from models import build_model
-from models.matcher_scene import build_matcher
-from losses import SetCriterion
-from datasets.sparse_targets import FrequencyBias
 
-import torch.distributed as dist
-import ignite.distributed as igdist
-from ignite.contrib.handlers.tqdm_logger import ProgressBar
-os.environ["HDF5_USE_FILE_LOCKING"]="FALSE"
+from engine import (build_model_and_criterion, build_optimizer, evaluate_patches, gather_evaluators, predict,
+                    train_one_epoch)
+from pid2graph.dataset import PIDAugment, PIDPatchDataset, collate
+from util.config import load_config, to_dict
+from util.dist import init_distributed, is_main_process, reduce_mean
+
+
 def parse_args():
-    parser = ArgumentParser()
-    parser.add_argument('--config',
-                        default=None,
-                        help='config file (.yml) containing the hyper-parameters for training. '
-                             'If None, use the nnU-Net config. See /config for examples.')
-    parser.add_argument('--resume', default='', type=str, help='checkpoint of the last epoch of the model')
-    parser.add_argument('--device', default='cuda',
-                            help='device to use for training')
-    parser.add_argument("--local_rank", default=0, type=int)
-    parser.add_argument("--nproc_per_node", default=None, type=int)
-    parser.add_argument('--cuda_visible_device', nargs='*', type=int, default=None,
-                            help='list of index where skip conn will be made')
-    parser.add_argument('--run_on', dest='run_on', help='set run on sg,road network,mi', type=str, default='sg')
-    parser.add_argument('--run_mode', dest='run_mode', help='set run mode predcls,sgcls,sgdet', type=str, default='sgdet')
-    # parser.add_argument('--use_coco', dest='use_coco', help='use coco validation or not', action='store_true')
-    parser.add_argument('--debug', dest='debug', help='do fast debug', action='store_true')  #TODO: remove
-    parser.add_argument('--exp_name', dest='exp_name', help='name of the experiment', type=str,required=True)  #TODO: remove
-    parser.add_argument('-b', dest='batch_size', help='batch size', type=int, default=32,required=True)
-    parser.add_argument('--eval', dest='eval', help='evaluate pertrain model', action='store_true')
-    parser.add_argument('--mR', dest='mR', help='evaluate mean recall', action='store_true')
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--config', default='configs/pid2graph.yaml')
+    p.add_argument('--exp-name', required=True)
+    p.add_argument('-b', '--batch-size', type=int, default=None, help='batch size per GPU')
+    p.add_argument('--data-root', default=None)
+    p.add_argument('--epochs', type=int, default=None)
+    p.add_argument('--workers', type=int, default=None)
+    p.add_argument('--resume', default='', help='checkpoint to resume (model, optimizer, scheduler, epoch)')
+    p.add_argument('--pretrain', default=None, help='checkpoint to initialise the model from')
+    p.add_argument('--amp', default=None, choices=['', 'bf16', 'fp16'])
+    p.add_argument('--device', default='cuda')
+    p.add_argument('--max-iters', type=int, default=0, help='debug: iterations per epoch')
+    p.add_argument('--max-samples', type=int, default=0, help='debug: number of train/val patches')
+    return p.parse_args()
 
-class obj:
-    def __init__(self, dict1):
-        self.__dict__.update(dict1)
-        
-def dict2obj(dict1):
-    return json.loads(json.dumps(dict1), object_hook=obj)
 
-def match_name_keywords(n, name_keywords):
-    out = False
-    for b in name_keywords:
-        if b in n:
-            out = True
-            break
-    return out
-def count_parameters(model):
-    return sum(p.numel() for p in model.parameters() if p.requires_grad)
-
-def main(rank, args):
-    
-    # Load the config files
-    with open(args.config) as f:
-        print('\n*** Config file')
-        print(args.config)
-        config = yaml.load(f, Loader=yaml.FullLoader)
-    config = dict2obj(config)
-    config.MODEL.RESUME = args.resume
+def apply_overrides(config, args):
+    if args.batch_size is not None:
+        config.DATA.BATCH_SIZE = args.batch_size
+    if args.data_root is not None:
+        config.DATA.ROOT = args.data_root
+    if args.epochs is not None:
+        config.TRAIN.EPOCHS = args.epochs
+    if args.workers is not None:
+        config.DATA.NUM_WORKERS = args.workers
+    if args.pretrain is not None:
+        config.TRAIN.PRETRAIN = args.pretrain
+    if args.amp is not None:
+        config.TRAIN.AMP = args.amp
     config.log.exp_name = args.exp_name
-    config.DATA.BATCH_SIZE = args.batch_size
-    #config.DATA.SEED = np.random.randint(2000)
-    if args.mR:
-        config.DATA.MEAN_RECALL = args.mR
-        config.USE_GT_FILTER = False
+    return config
 
-    print('Experiment Name : ',config.log.exp_name)
-    print('Batch size : ', config.DATA.BATCH_SIZE)
-    if args.debug:
-        config.DATA.NUM_WORKERS = 0
-    exp_path = os.path.join(config.TRAIN.SAVE_PATH, "runs", '%s_%d' % (config.log.exp_name, config.DATA.SEED))
-    if os.path.exists(exp_path) and args.resume == None:
-        print('WARNING: Experiment folder exist, please change exp name in config file')
-        pass # TODO: ask for overwrite permission
-    elif not args.eval and not len(config.MODEL.RESUME)>0:
-        os.makedirs(exp_path,exist_ok=True)
-        copyfile(args.config, os.path.join(exp_path, "config.yaml"))
 
+def load_weights(model, path):
+    ckpt = torch.load(path, map_location='cpu', weights_only=False)
+    state = ckpt.get('model', ckpt)
+    own = model.state_dict()
+    # heads whose shape differs (e.g. a different number of classes) are re-initialised
+    compatible = {k: v for k, v in state.items() if k in own and own[k].shape == v.shape}
+    missing, unexpected = model.load_state_dict(compatible, strict=False)
+    skipped = sorted(set(state) - set(compatible))
+    if is_main_process():
+        print(f'Loaded {path}: {len(compatible)} tensors, {len(missing)} missing, {len(skipped)} skipped')
+
+
+def main():
+    args = parse_args()
+    distributed, rank, local_rank, world_size = init_distributed()
+    config = apply_overrides(load_config(args.config), args)
+    device = torch.device(args.device if torch.cuda.is_available() or args.device == 'cpu' else 'cpu')
+    if device.type == 'cuda':
+        device = torch.device('cuda', torch.cuda.current_device())
+
+    seed = int(config.DATA.SEED) + rank
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = True
-    torch.backends.cudnn.enabled = True
-    torch.multiprocessing.set_sharing_strategy('file_system')
-    # device = torch.device("cuda") if args.device=='cuda' else torch.device("cpu")
-    args.distributed = False
-    args.rank = rank  # args.rank = int(os.environ["RANK"])
-    if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
-        args.distributed = int(os.environ['WORLD_SIZE']) > 1
-        args.gpu = int(os.environ["LOCAL_RANK"])  # args.gpu = 'cuda:%d' % args.local_rank
-        args.world_size = int(os.environ['WORLD_SIZE'])  # igdist.get_world_size()
-        print('Running Distributed:',args.distributed, '; GPU:', args.gpu, '; RANK:', args.rank)
 
-    if igdist.get_local_rank() > 0:
-        # Ensure that only local rank 0 download the dataset
-        # Thus each node will download a copy of the dataset
-        igdist.barrier()
+    exp_dir = os.path.join(config.TRAIN.SAVE_PATH, 'runs', config.log.exp_name)
+    writer = None
+    if is_main_process():
+        os.makedirs(exp_dir, exist_ok=True)
+        with open(os.path.join(exp_dir, 'config.yaml'), 'w') as f:
+            yaml.safe_dump(to_dict(config), f, sort_keys=False)
+        writer = SummaryWriter(exp_dir)
+        print(f'Experiment dir: {exp_dir} | world size {world_size} | batch/GPU {config.DATA.BATCH_SIZE}')
 
-    train_ds, val_ds = build_scene_graph_data(config, mode='split',
-                                              debug=args.debug
-    )
+    augment = PIDAugment(config.AUGMENT, seed=seed) if config.AUGMENT.ENABLED else None
+    max_nodes = config.MODEL.DECODER.NUM_QUERIES - 1
+    train_ds = PIDPatchDataset(config.DATA.ROOT, 'train', augment=augment, max_nodes=max_nodes,
+                               subsets=config.DATA.TRAIN_SUBSETS or None)
+    val_ds = PIDPatchDataset(config.DATA.ROOT, 'val', max_nodes=max_nodes)
+    train_set, val_set = train_ds, val_ds
+    if args.max_samples:
+        train_set = Subset(train_ds, range(min(args.max_samples, len(train_ds))))
+        val_set = Subset(val_ds, range(min(args.max_samples, len(val_ds))))
+    if is_main_process():
+        print(f'train patches: {len(train_set)} | val patches: {len(val_set)}')
 
-    if igdist.get_local_rank() == 0:
-        # Ensure that only local rank 0 download the dataset
-        igdist.barrier()
+    train_sampler = DistributedSampler(train_set, shuffle=True) if distributed else RandomSampler(train_set)
+    val_sampler = DistributedSampler(val_set, shuffle=False) if distributed else SequentialSampler(val_set)
+    loader_kw = dict(batch_size=config.DATA.BATCH_SIZE, num_workers=config.DATA.NUM_WORKERS, collate_fn=collate,
+                     pin_memory=device.type == 'cuda', persistent_workers=config.DATA.NUM_WORKERS > 0)
+    train_loader = DataLoader(train_set, sampler=train_sampler, drop_last=True, **loader_kw)
+    val_loader = DataLoader(val_set, sampler=val_sampler, **loader_kw)
 
-    train_loader = igdist.auto_dataloader(train_ds,
-                                batch_size=config.DATA.BATCH_SIZE,
-                                num_workers=config.DATA.NUM_WORKERS,
-                                collate_fn=image_graph_collate_scene_graph,
-                                pin_memory=True,
-                                shuffle=True)
-    val_loader = igdist.auto_dataloader(val_ds,
-                                batch_size=config.DATA.BATCH_SIZE,
-                                num_workers=config.DATA.NUM_WORKERS,
-                                collate_fn=image_graph_collate_scene_graph,
-                                pin_memory=True,
-                                shuffle=False)
+    model, criterion = build_model_and_criterion(config, device)
+    if config.TRAIN.PRETRAIN:
+        load_weights(model, config.TRAIN.PRETRAIN)
+    model_without_ddp = model
+    if distributed:
+        model = torch.nn.parallel.DistributedDataParallel(
+            model, device_ids=[device.index] if device.type == 'cuda' else None)
+    if is_main_process():
+        print('trainable parameters:', sum(p.numel() for p in model_without_ddp.parameters() if p.requires_grad))
 
-    device = torch.device(args.device)
-    if args.distributed:
-        torch.cuda.set_device(args.gpu)
-        # dist.init_process_group(backend='nccl', init_method='env://', world_size=args.world_size, rank=args.rank)
-        args.rank = igdist.get_rank()
-        device = torch.device(f"cuda:{args.rank}")
+    optimizer, scheduler = build_optimizer(model_without_ddp, config)
+    scaler = torch.amp.GradScaler('cuda', enabled=str(config.TRAIN.AMP).lower() == 'fp16')
 
-    #BUILD MODEL
-    model = build_model(config)
-    print('Number of parameters : ',count_parameters(model))
-    if config.MODEL.DECODER.FREQ_BIAS: # use freq bias
-        logsoftmax = True if hasattr(config.MODEL.DECODER,'LOGSOFTMAX_FREQ') and config.MODEL.DECODER.LOGSOFTMAX_FREQ else False
-        freq_baseline = FrequencyBias(config.DATA.FREQ_BIAS, train_ds, dropout=config.MODEL.DECODER.FREQ_DR, logsoftmax=logsoftmax)
+    start_epoch, best_val = 0, float('inf')
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location='cpu', weights_only=False)
+        model_without_ddp.load_state_dict(ckpt['model'])
+        optimizer.load_state_dict(ckpt['optimizer'])
+        scheduler.load_state_dict(ckpt['scheduler'])
+        scaler.load_state_dict(ckpt['scaler'])
+        start_epoch, best_val = ckpt['epoch'] + 1, ckpt.get('best_val', best_val)
+        if is_main_process():
+            print(f'Resumed from {args.resume} at epoch {start_epoch}')
 
-    net_wo_dist = model.to(device)
-    relation_embed = model.relation_embed.to(device)
-    freq_baseline = freq_baseline.to(device) if config.MODEL.DECODER.FREQ_BIAS else None
+    for epoch in range(start_epoch, config.TRAIN.EPOCHS):
+        if distributed:
+            train_sampler.set_epoch(epoch)
+        train_losses = train_one_epoch(model, criterion, train_loader, optimizer, scaler, config, device, epoch,
+                                       writer=writer, max_iters=args.max_iters)
+        scheduler.step()
 
+        val_losses, metrics = {}, {}
+        if (epoch + 1) % config.TRAIN.VAL_INTERVAL == 0 or epoch + 1 == config.TRAIN.EPOCHS:
+            preds, val_losses = predict(model_without_ddp, val_loader, config, device, criterion=criterion,
+                                        max_iters=args.max_iters)
+            val_losses = {k: reduce_mean(v, device) for k, v in val_losses.items()}
+            evaluators = gather_evaluators(evaluate_patches(preds, val_ds, config, by_subset=False),
+                                           config.EVAL.IOU_THRESH)
+            if is_main_process():
+                metrics = evaluators['all'].summarize()
 
-    model = igdist.auto_model(model)
-    relation_embed = igdist.auto_model(relation_embed)
-    #freq_baseline = igdist.auto_model(freq_baseline) if config.MODEL.DECODER.FREQ_BIAS and logsoftmax else None
+        if is_main_process():
+            for k, v in train_losses.items():
+                writer.add_scalar(f'train/{k}', v, epoch)
+            for k, v in val_losses.items():
+                writer.add_scalar(f'val/{k}', v, epoch)
+            for k in ('symbol_mAP', 'node_AP', 'edge_mAP'):
+                if k in metrics:
+                    writer.add_scalar(f'val/{k}', metrics[k], epoch)
+            writer.add_scalar('lr', optimizer.param_groups[0]['lr'], epoch)
+            summary = ' '.join(f'{k} {metrics[k]:.4f}' for k in ('symbol_mAP', 'node_AP', 'edge_mAP') if k in metrics)
+            val_msg = f' | val loss {val_losses["total"]:.4f} | {summary}' if val_losses else ''
+            print(f'== epoch {epoch}: train loss {train_losses.get("total", float("nan")):.4f}{val_msg}', flush=True)
 
-    if args.distributed:
-        net_wo_dist = model.module
+            ckpt = {'model': model_without_ddp.state_dict(), 'optimizer': optimizer.state_dict(),
+                    'scheduler': scheduler.state_dict(), 'scaler': scaler.state_dict(), 'epoch': epoch,
+                    'config': to_dict(config), 'metrics': metrics, 'val_losses': val_losses}
+            if val_losses and val_losses['total'] < best_val:
+                best_val = val_losses['total']
+                ckpt['best_val'] = best_val
+                torch.save(ckpt, os.path.join(exp_dir, 'best.pt'))
+                print(f'   new best validation loss {best_val:.4f} -> best.pt')
+            ckpt['best_val'] = best_val
+            torch.save(ckpt, os.path.join(exp_dir, 'last.pt'))
 
-    matcher = build_matcher(config=config)
-    loss = SetCriterion(config, matcher, relation_embed, freq_baseline=freq_baseline if  config.MODEL.DECODER.FREQ_BIAS else None,
-                        use_target=True, focal_alpha=config.TRAIN.FOCAL_LOSS_ALPHA).to(device) #use target uses gt label for freq baseline
-
-    #lr_grp_primary = ['relation','backbone','reference_points', 'sampling_offsets'] if  config.TRAIN.REL_OPTIMIZER else ['backbone','reference_points', 'sampling_offsets']
-    param_dicts = [
-        {
-            "params":
-                [p for n, p in model.named_parameters()
-                 if not match_name_keywords(n, ["backbone",'reference_points', 'sampling_offsets']) and p.requires_grad],
-            "lr": float(config.TRAIN.LR)
-        },
-        {
-            "params": [p for n, p in model.named_parameters() if match_name_keywords(n, ["backbone"]) and p.requires_grad],
-            "lr": float(config.TRAIN.LR_BACKBONE)
-        },
-        {
-            "params": [p for n, p in model.named_parameters() if match_name_keywords(n, ['reference_points', 'sampling_offsets']) and p.requires_grad],
-            "lr": float(config.TRAIN.LR) * 0.1
-        },
-        {
-            "params": [p for n, p in freq_baseline.named_parameters() if p.requires_grad
-                       and config.MODEL.DECODER.FREQ_BIAS ], "lr": float(config.TRAIN.LR)
-        }, #and logsoftmax
-
-    ]
-
-    optimizer = torch.optim.AdamW(
-        param_dicts, lr=float(config.TRAIN.LR), weight_decay=float(config.TRAIN.WEIGHT_DECAY)
-    )
-    optimizer = igdist.auto_optim(optimizer)
-
-    # LR schedular
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, config.TRAIN.LR_DROP)
-
-    if  len(config.MODEL.RESUME)>1 or len(config.MODEL.PRETRAIN)>1:
-        assert not (len(config.MODEL.RESUME) > 0 and len(
-            config.MODEL.PRETRAIN) > 0), 'Both pretrain and resume cant be used together'
-        ckpt_path = config.MODEL.RESUME if len(config.MODEL.RESUME) > 0 else config.MODEL.PRETRAIN
-        checkpoint = torch.load(ckpt_path, map_location='cpu')
-        if len(config.MODEL.PRETRAIN) > 0:
-            keys_to_alter = [x for x in list(checkpoint['model'].keys()) if 'class_embed' in x or 'bbox_embed' in x]
-            for key in keys_to_alter:
-                if 'class' in key:
-                    del checkpoint['model'][key]
-                if 'bbox' in key :
-                    checkpoint['model']['transformer.decoder.'+key]=checkpoint['model'][key]
-                    #del checkpoint['model'][key]
-            with torch.no_grad():
-                if config.MODEL.DECODER.NUM_QUERIES == 300 + 1:  # add only object query embedding
-                    net_wo_dist.query_embed.weight[:-1, :] = checkpoint['model']['query_embed.weight']
-            # remove query embedding
-            del checkpoint['model']['query_embed.weight']
-            missing_keys, unexpected_keys = net_wo_dist.load_state_dict(checkpoint['model'], strict=False)
-        else:
-            missing_keys, unexpected_keys = net_wo_dist.load_state_dict(checkpoint['net'], strict=False)
-        if len(missing_keys) > 0:
-            print('Missing Keys: {}'.format(missing_keys))
-        if len(unexpected_keys) > 0:
-            print('Unexpected Keys: {}'.format(unexpected_keys))
-        if len(config.MODEL.RESUME) > 0 and not args.eval:
-            optimizer.load_state_dict(checkpoint['optimizer'])
-            scheduler.load_state_dict(checkpoint['scheduler'])
-            last_epoch = scheduler.last_epoch
-    if not args.eval:
-        writer = SummaryWriter(
-            log_dir=os.path.join(config.TRAIN.SAVE_PATH, "runs", '%s_%d' % (config.log.exp_name, config.DATA.SEED)),
-        )
-    else:
-        writer=None
-
-
-    coco_evaluator = None
-    if 'sg' in args.run_on:
-        from evaluator_sg import build_evaluator,CocoMock
-        # from datasets.convert_to_coco import convert_to_coco
-        # coco_evaluator = convert_to_coco(val_loader, config) if args.use_coco else None
-    else:
-        from evaluator import build_evaluator
-
-    evaluator = build_evaluator(
-        val_loader,
-        model,
-        optimizer,
-        scheduler,
-        writer,
-        config,
-        device,
-        coco_evaluator=coco_evaluator,
-        debug=args.debug,
-        distributed=args.distributed,
-        local_rank=args.rank,
-        freq_baseline=freq_baseline if config.MODEL.DECODER.FREQ_BIAS else None
-    )
-    trainer = build_trainer(
-        train_loader,
-        model,
-        loss,
-        optimizer,
-        scheduler,
-        writer,
-        evaluator,
-        config,
-        device,
-        # fp16=args.fp16,
-        distributed=args.distributed,
-        local_rank=args.rank,
-    )
-    if dist.get_rank()==0:
-        pbar = ProgressBar()
-        if args.eval:
-            pbar.attach(evaluator)
-        else:
-            pbar.attach(trainer, output_transform= lambda x: {'loss': x["loss"]["total"]})
-    if len(config.MODEL.RESUME) > 0 and not args.eval:
-        evaluator.state.epoch = last_epoch
-        trainer.state.epoch = last_epoch
-        trainer.state.iteration = trainer.state.epoch_length * last_epoch
-
-    # logging.basicConfig(stream=sys.stdout, level=logging.INFO)
-    if args.eval:
-        evaluator.run()
-    else:
-        trainer.run()
-    dist.destroy_process_group()
+    if writer is not None:
+        writer.close()
+    if distributed:
+        torch.distributed.destroy_process_group()
 
 
 if __name__ == '__main__':
-    args = parse_args()
-    if args.cuda_visible_device is not None:
-        os.environ["CUDA_VISIBLE_DEVICES"] = ','.join(map(str, args.cuda_visible_device))
-
-    with igdist.Parallel(backend='gloo', nproc_per_node=args.nproc_per_node) as parallel:
-        parallel.run(main, args)
+    main()

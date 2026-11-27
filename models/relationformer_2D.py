@@ -4,14 +4,13 @@ RelationFormer model and criterion classes.
 import torch
 import torch.nn.functional as F
 from torch import nn
-# from torchvision.ops import nms
-import matplotlib.pyplot as plt
 import math
 import copy
 
 from .deformable_detr_backbone import build_backbone
 from .deformable_detr_2D import build_deforamble_transformer
-from .utils import nested_tensor_from_tensor_list, NestedTensor, inverse_sigmoid,reset_parameters
+from .ops.modules import set_deform_attn_impl
+from .utils import nested_tensor_from_tensor_list, NestedTensor, inverse_sigmoid
 
 class RelationFormer(nn.Module):
     """ This is the RelationFormer module that performs object detection """
@@ -29,8 +28,7 @@ class RelationFormer(nn.Module):
         self.two_stage = config.MODEL.DECODER.TWO_STAGE
         self.aux_loss = config.MODEL.DECODER.AUX_LOSS
         self.with_box_refine = config.MODEL.DECODER.WITH_BOX_REFINE
-        self.focal_loss = not config.TRAIN.FOCAL_LOSS_ALPHA==''
-        self.num_classes = config.MODEL.NUM_OBJ_CLS if self.focal_loss else config.MODEL.NUM_OBJ_CLS+1
+        self.num_classes = config.MODEL.NUM_OBJ_CLS + 1  # class 0 is "no object"
 
         self.class_embed = nn.Linear(self.hidden_dim, self.num_classes)
         self.bbox_embed = MLP(self.hidden_dim, self.hidden_dim, 2*config.DATA.DIM, 3)
@@ -69,15 +67,6 @@ class RelationFormer(nn.Module):
                     nn.Conv2d(self.backbone.num_channels[0], self.hidden_dim, kernel_size=1),
                     nn.GroupNorm(32, self.hidden_dim),
                 )])
-        if config.TRAIN.FOCAL_LOSS_ALPHA:
-            prior_prob = 0.01
-            bias_value = -math.log((1 - prior_prob) / prior_prob)
-            self.class_embed.bias.data = torch.ones(self.num_classes) * bias_value
-            nn.init.constant_(self.bbox_embed.layers[-1].weight.data, 0)
-            nn.init.constant_(self.bbox_embed.layers[-1].bias.data, 0)
-            for proj in self.input_proj:
-                nn.init.xavier_uniform_(proj[0].weight, gain=1)
-                nn.init.constant_(proj[0].bias, 0)
 
         num_pred = (self.transformer.decoder.num_layers + 1) if self.two_stage else self.transformer.decoder.num_layers
         
@@ -225,11 +214,8 @@ def _get_clones(module, N):
     return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
 
 def build_relationformer(config, **kwargs):
-    if 'swin' in config.MODEL.ENCODER.BACKBONE:
-        from .swin_transformer import build_swin_backbone
-        backbone = build_swin_backbone(config.MODEL.ENCODER.BACKBONE)
-    else:
-        backbone = build_backbone(config)
+    set_deform_attn_impl(getattr(config.MODEL, 'DEFORM_ATTN_IMPL', 'auto'))
+    backbone = build_backbone(config)
     transformer = build_deforamble_transformer(config)
 
     model = RelationFormer(

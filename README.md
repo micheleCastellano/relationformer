@@ -1,72 +1,98 @@
-# Relationformer: A Unified Framework for Image-to-Graph Generation
+# Relationformer per PID2Graph (branch `pid2graph`)
 
-## Requirements
-* CUDA>=9.2
-* PyTorch>=1.7.1
+Riproduzione della pipeline di *Stürmer, Graumann, Koch — "From Engineering Diagrams to Graphs:
+Digitizing P&IDs with Transformers"* ([arXiv:2411.13929](https://arxiv.org/abs/2411.13929)): il
+Relationformer estrae simboli (nodi) e connessioni (archi) da P&ID, a partire dal dataset
+[PID2Graph](https://zenodo.org/records/14803338) nella versione **Complete**.
 
-For other system requirements please follow
+La descrizione dettagliata della pipeline e delle scelte implementative è in [doc/PIPELINE.md](doc/PIPELINE.md).
+
+## Struttura
+
+```
+preprocess.py            Complete -> patch 1500 px (overlap 50%) ridimensionate a 512 px + split per tavola
+train.py                 training (singola GPU o torchrun/DDP)
+evaluate.py              metriche su patch e su tavole ricucite (stitching)
+engine.py                loop di training, predizione, valutazione
+losses.py                loss del Relationformer (archi non orientati)
+configs/pid2graph.yaml   iperparametri (Tabella A1 del paper)
+pid2graph/               lettura GraphML, patching, dataset/augmentation, inferenza, stitching, metriche
+models/                  Relationformer (ResNet + deformable DETR + token di relazione), matcher, ops CUDA
+scripts/                 setup dell'ambiente e job SLURM
+tests/                   test (pytest)
+```
+
+## Installazione
+
+PyTorch va installato con la build CUDA adatta alla macchina (le GPU Blackwell, es. RTX 50xx,
+richiedono CUDA >= 12.8):
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+# Linux: source .venv/bin/activate      Windows: .\.venv\Scripts\activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+pip install -r requirements.txt ninja
 ```
 
-### Compiling CUDA operators
-```bash
-cd ./models/ops
-python setup.py install
-```
-
-## Code Usage
-
-## 1. Dataset preparation
-
-Please download [Visual Genome dataset](https://visualgenome.org/), [Stanford correction](https://github.com/rowanz/neural-motifs/tree/master/data/stanford_filtered), [other files](https://drive.google.com/drive/folders/1ClYMg-1EHbf7ap4N-7aBoJlXkRtlKVa_?usp=sharing) (VG.pt, obj_count.pkl) for reproducibility and organize them as following:
-
-```
-code_root/
-└── data/
-    └── visual_genome/
-        ├── VG.pt
-        ├── obj_count.pkl
-        ├── VG_100K/
-        |    ├── 1.jpg
-        |    ├── 2.jpg
-        |    ├── ...
-        |    └── ...
-        └── stanford_filtered/
-             ├── image_data.json
-             ├── proposals.h5
-             ├── VG-SGG-dicts.json
-             └── VG-SGG.h5
-
-```
-
-## 2. Training
-
-#### 2.1 Prepare config file
-
-The config file can be found at `.configs/scene_2d.yaml`. Make custom changes if necessary.
-
-### 2.2.a Instruction for multi-gpu training e.g. using GPU 2
-`python3 train.py --config configs/scene_2d.yaml --cuda_visible_device 0 1 2 --nproc_per_node 3 --b 16 `
-
-### 2.2.b Instruction for training with SLURM
-`srun -u --nodelist worker-2 --gres=gpu:1 -c 16 python3 train.py --config configs/scene_2d.yaml --nproc_per_node 1 --b 16`
-
-### 2.2.c Distributed training e.g. using 4 GPUs
-`srun -u --nodelist worker-1 --gres=gpu:4 -c 16 python3 train.py --config configs/scene_2d.yaml --nproc_per_node=4`
-
-## 3. Evaluation
-
-Once you have the config file and trained model of Relation, run following command to evaluate it on test set:
+Operatore di attenzione deformabile (necessario per velocità e memoria; senza estensione compilata
+viene usata un'implementazione PyTorch molto più lenta):
 
 ```bash
-python run_batch_inference_eval.py --config configs/scene_2d --model ./trained_weights/last_checkpoint.pt --eval
+cd models/ops
+TORCH_CUDA_ARCH_LIST="8.0;8.6;9.0;12.0" python setup.py build install   # FORCE_CUDA=1 se non c'è una GPU visibile
+python test.py
 ```
 
-## 4. Interactive notebook
+Su Windows il comando va eseguito in un prompt con l'ambiente di Visual Studio (`vcvars64.bat`).
 
-Please find the `debug_relationformer.ipynb` for interactive evaluation and visualization
+## Utilizzo
 
-## Extra  
-The result on scene graph is reported with ***ResNet-50*** as backbone and tested on Visual Genome dataset. However we incorporated [SWIN ](https://arxiv.org/pdf/2103.14030.pdf) transformer backbone and [Open Image](https://storage.googleapis.com/openimages/web/index.html) dataset for large scale experiment.
+```bash
+# 1. preprocessing (split per tavola: OPEN100 solo test; Dataset PID e Synthetic 90% train/val, 10% test)
+python preprocess.py --data-root /path/PID2Graph/Complete --out ./data/pid2graph_patches
+
+# 2. training
+python train.py --config configs/pid2graph.yaml --exp-name run1 -b 20
+torchrun --nproc_per_node 4 train.py --config configs/pid2graph.yaml --exp-name run1 -b 20
+
+# 3. valutazione su patch e tavole complete (risultati in results/run1/metrics.json)
+python evaluate.py --checkpoint trained_weights/runs/run1/best.pt --split test --out results/run1 --save-graphs
+
+# test
+python -m pytest tests
+```
+
+Opzioni utili: `--amp bf16` (mixed precision), `--pretrain <ckpt>` (fine-tuning, come la seconda fase
+del paper), `--resume <ckpt>`, `--max-iters`/`--max-samples` (debug).
+
+### Cluster SLURM
+
+```bash
+bash scripts/setup_env.sh                                        # una volta: venv, torch, ops CUDA, pesi ResNet
+sbatch scripts/preprocess.slurm /path/PID2Graph/Complete
+EXP=run1 sbatch scripts/train.slurm                              # torchrun su tutte le GPU del nodo, auto-resume
+EXP=run1 sbatch scripts/evaluate.slurm
+```
+
+Nomi dei moduli, partizioni e numero di GPU negli script vanno adattati al cluster.
+
+## Citazioni
+
+```bibtex
+@inproceedings{stuermer2025pid2graph,
+  title={From Engineering Diagrams to Graphs: Digitizing P\&IDs with Transformers},
+  author={St{\"u}rmer, Jan Marius and Graumann, Marius and Koch, Tobias},
+  booktitle={2025 IEEE 12th International Conference on Data Science and Advanced Analytics (DSAA)},
+  year={2025}
+}
+@article{shit2022relationformer,
+  title={Relationformer: A Unified Framework for Image-to-Graph Generation},
+  author={Shit, Suprosanna and Koner, Rajat and Wittmann, Bastian and others},
+  journal={arXiv preprint arXiv:2203.10202},
+  year={2022}
+}
+```
+
+Il codice del Relationformer è rilasciato con licenza Apache 2.0 e
+deriva da [DETR](https://github.com/facebookresearch/detr) e
+[Deformable-DETR](https://github.com/fundamentalvision/Deformable-DETR).
