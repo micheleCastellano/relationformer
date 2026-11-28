@@ -1,6 +1,9 @@
 """Evaluation on patches and on stitched full plans (Table III of the paper).
 
-    python evaluate.py --checkpoint trained_weights/runs/run1/best.pt --split test --out results/run1
+Run from the repository root (``DATA.ROOT`` and the checkpoint paths are relative to it)::
+
+    python methods/relationformer/evaluate.py --checkpoint trained_weights/relationformer/runs/run1/best.pt \
+        --split test --out results/relationformer/run1
 
 The configuration stored in the checkpoint is used unless ``--config`` is given. Results are printed
 per subset and written to ``<out>/metrics.json``; ``--save-graphs`` also writes the stitched graphs
@@ -15,7 +18,7 @@ from torch.utils.data import DataLoader, Subset
 
 from engine import build_model_and_criterion, evaluate_patches, evaluate_stitched, predict
 from pid2graph.dataset import PIDPatchDataset, collate
-from pid2graph.graphml import write_graphml
+from pid2graph.pipeline import format_table, write_plan_graphs
 from util.config import _wrap, load_config
 
 
@@ -34,14 +37,6 @@ def parse_args():
     p.add_argument('--max-plans', type=int, default=0, help='debug: number of plans per subset')
     p.add_argument('--device', default='cuda')
     return p.parse_args()
-
-
-def format_table(title, results):
-    keys = ['symbol_mAP', 'node_AP', 'edge_mAP']
-    lines = [title, f'{"subset":<22}' + ''.join(f'{k:>12}' for k in keys) + f'{"graphs":>8}']
-    for name, r in results.items():
-        lines.append(f'{name:<22}' + ''.join(f'{100 * r[k]:>12.2f}' for k in keys) + f'{r["n_graphs"]:>8}')
-    return '\n'.join(lines)
 
 
 def main():
@@ -78,11 +73,7 @@ def main():
         results['stitched'] = {k: v.summarize() for k, v in sorted(evaluators.items())}
         print(format_table('\nStitched', results['stitched']))
         if args.out and args.save_graphs:
-            for (subset, plan), g in graphs.items():
-                folder = os.path.join(args.out, 'graphs', subset.replace(' ', '_'))
-                os.makedirs(folder, exist_ok=True)
-                write_graphml(os.path.join(folder, f'{plan}.graphml'), g['boxes'], g['labels'], g['edges'],
-                              node_scores=g['scores'], edge_scores=g['edge_scores'])
+            write_plan_graphs(graphs, args.out)
 
     if args.out:
         os.makedirs(args.out, exist_ok=True)

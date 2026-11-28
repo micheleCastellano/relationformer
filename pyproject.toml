@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pid2graph"
+version = "0.1.0"
+description = "Model-agnostic PID2Graph tools: GraphML I/O, patching, stitching, metrics and evaluation pipeline"
+requires-python = ">=3.9"
+dependencies = ["numpy", "scipy", "pillow"]
+
+[project.optional-dependencies]
+torch = ["torch"]   # only needed by pid2graph.dataset
+
+[tool.setuptools]
+packages = ["pid2graph"]

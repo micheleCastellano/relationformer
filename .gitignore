@@ -6,6 +6,13 @@
 *data
 *resources
 *trained_weights
-*models/ops/*
+**/models/ops/build/
+**/models/ops/dist/
 output/
-.venv/
+.venv
+.venv-uv
+.venv-pre-uv/
+logs/*
+!logs/.gitkeep
+.pytest*
+*.egg-info/

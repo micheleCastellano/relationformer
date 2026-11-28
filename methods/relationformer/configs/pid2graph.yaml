@@ -3,7 +3,7 @@
 
 DATA:
   DIM: 2
-  ROOT: ./data/pid2graph_patches   # output of preprocess.py
+  ROOT: ./data/pid2graph_patches   # output of preprocess.py (paths are relative to the repository root)
   BATCH_SIZE: 20                    # paper; per GPU, can be overwritten with -b
   NUM_WORKERS: 8
   SEED: 42
@@ -62,7 +62,7 @@ TRAIN:
   CLIP_MAX_NORM: 0.1
   AMP: ''                           # '' (fp32) | bf16 | fp16
   PRETRAIN: ''                      # checkpoint to fine-tune from (model weights only)
-  SAVE_PATH: ./trained_weights
+  SAVE_PATH: ./trained_weights/relationformer
   VAL_INTERVAL: 1
   LOG_INTERVAL: 50
   # matcher

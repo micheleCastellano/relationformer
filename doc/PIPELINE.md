@@ -89,9 +89,9 @@ di scala (0.8–1.0: solo zoom-out, così nessun nodo esce dalla patch e il graf
 luminosità/contrasto e blur gaussiano. I box dei simboli diventano il box che racchiude il box ruotato;
 i nodi puntiformi si spostano con il loro centro e mantengono la dimensione.
 
-## 5. Modello ([models/](../models/))
+## 5. Modello ([methods/relationformer/models/](../methods/relationformer/models/))
 
-Il Relationformer è invariato nella struttura ([models/relationformer_2D.py](../models/relationformer_2D.py)):
+Il Relationformer è invariato nella struttura ([methods/relationformer/models/relationformer_2D.py](../methods/relationformer/models/relationformer_2D.py)):
 
 - backbone ResNet-101 con FrozenBatchNorm (pesi ImageNet di torchvision), feature di `layer2..4` più un
   quarto livello ottenuto con una convoluzione con stride 2;
@@ -101,12 +101,12 @@ Il Relationformer è invariato nella struttura ([models/relationformer_2D.py](..
 - testa relazioni: MLP su `[o_i, o_j, r]`, dove `o` è l'object token concatenato a logit e box, con
   3 uscite (nessun arco, solid, non-solid).
 
-L'attenzione deformabile usa l'estensione CUDA compilata ([models/ops](../models/ops/), aggiornata alle
+L'attenzione deformabile usa l'estensione CUDA compilata ([methods/relationformer/models/ops](../methods/relationformer/models/ops/), aggiornata alle
 API di PyTorch 2.x e a CUDA 13); se non è disponibile si usa l'implementazione PyTorch
 (`MODEL.DEFORM_ATTN_IMPL`), molto più lenta. L'operatore lavora sempre in fp32, quindi la mixed precision
 (`TRAIN.AMP: bf16`) è compatibile.
 
-## 6. Loss ([losses.py](../losses.py), [models/matcher.py](../models/matcher.py))
+## 6. Loss ([methods/relationformer/losses.py](../methods/relationformer/losses.py), [methods/relationformer/models/matcher.py](../methods/relationformer/models/matcher.py))
 
 - matching ungherese query ↔ nodi GT con costo `3·classe + 2·L1 + 3·GIoU`;
 - nodi: cross-entropy (peso 0.1 per "nessun oggetto"), L1 e GIoU sui box;
@@ -116,7 +116,7 @@ API di PyTorch 2.x e a CUDA 13); se non è disponibile si usa l'implementazione 
   al logging (non ha gradiente);
 - le stesse loss sono applicate agli output intermedi dei 5 layer precedenti del decoder.
 
-## 7. Training ([train.py](../train.py), [engine.py](../engine.py))
+## 7. Training ([methods/relationformer/train.py](../methods/relationformer/train.py), [methods/relationformer/engine.py](../methods/relationformer/engine.py))
 
 Loop PyTorch puro, con DDP tramite `torchrun` (sostituisce MONAI/Ignite del branch originale, non
 compatibili con PyTorch 2.x). AdamW, LR 1e-4 (backbone 3e-5, `reference_points`/`sampling_offsets`
@@ -131,12 +131,12 @@ del paper (pre-training e fine-tuning).
 
 ## 8. Inferenza e stitching
 
-`graph_infer` ([pid2graph/inference.py](../pid2graph/inference.py)): un nodo esiste se l'argmax della
+`graph_infer` ([methods/relationformer/inference.py](../methods/relationformer/inference.py)): un nodo esiste se l'argmax della
 classe non è "nessun oggetto"; per ogni coppia non ordinata si media la probabilità calcolata nei due
 ordini `(i, j)` e `(j, i)`; un arco esiste se `1 − p(nessun arco) ≥ EVAL.EDGE_THRESH`, con classe e
 confidenza della classe più probabile.
 
-Lo stitching ([pid2graph/stitching.py](../pid2graph/stitching.py)) segue i passi della sezione III-B:
+Lo stitching ([pid2graph/stitching.py](../pid2graph/stitching.py), [pid2graph/pipeline.py](../pid2graph/pipeline.py)) segue i passi della sezione III-B:
 
 1. confidenza abbassata vicino al bordo: `ĉ = c − α·exp(−3·|2d/S|)`, `α = 0.4`;
 2. scarto delle predizioni con confidenza sotto `STITCH.SCORE_THRESH` e dei `border_node`;

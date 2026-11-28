@@ -4,15 +4,14 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 
-import numpy as np
 import torch
 
+from inference import graph_infer
 from losses import SetCriterion
 from models import build_model
 from models.matcher import build_matcher
-from pid2graph.inference import graph_infer
+from pid2graph import pipeline
 from pid2graph.metrics import GraphEvaluator
-from pid2graph.stitching import stitch_graphs
 from util.dist import all_gather_object, is_main_process, reduce_mean
 
 
@@ -96,9 +95,7 @@ def train_one_epoch(model, criterion, loader, optimizer, scaler, config, device,
 
 def gt_graph(target, size):
     """Target of the dataset -> graph dict in pixel coordinates (xyxy)."""
-    b = target['boxes'].cpu().numpy().astype(np.float64) * size
-    boxes = np.concatenate((b[:, :2] - b[:, 2:] / 2, b[:, :2] + b[:, 2:] / 2), 1)
-    return {'boxes': boxes, 'labels': target['labels'].cpu().numpy(), 'edges': target['edges'].cpu().numpy()}
+    return pipeline.target_to_graph({k: target[k].cpu().numpy() for k in ('boxes', 'labels', 'edges')}, size)
 
 
 @torch.no_grad()
@@ -131,12 +128,7 @@ def predict(model, loader, config, device, criterion=None, max_iters=0):
 
 def evaluate_patches(preds, dataset, config, by_subset=True):
     """Patch-level metrics, overall and per subset. ``preds`` is the output of ``predict``."""
-    evaluators = defaultdict(lambda: GraphEvaluator(config.EVAL.IOU_THRESH))
-    for idx, (pred, gt) in preds.items():
-        evaluators['all'].add(pred, gt)
-        if by_subset:
-            evaluators[dataset.samples[idx]['subset']].add(pred, gt)
-    return evaluators
+    return pipeline.evaluate_patches(preds, dataset, config.EVAL.IOU_THRESH, by_subset=by_subset)
 
 
 def gather_evaluators(evaluators, iou_thr):
@@ -155,27 +147,5 @@ def gather_evaluators(evaluators, iou_thr):
 
 def evaluate_stitched(preds, dataset, config, return_graphs=False):
     """Stitch the patch predictions of every plan and evaluate them against the full plan graph."""
-    meta = dataset.meta
-    scale = meta['out_size'] / meta['patch_size']
-    plan_index = dataset.plan_index()
-    evaluators = defaultdict(lambda: GraphEvaluator(config.EVAL.IOU_THRESH))
-    graphs = {}
-    for plan in dataset.plans:
-        key = (plan['subset'], plan['plan'])
-        idxs = [i for i in plan_index.get(key, []) if i in preds]
-        if not idxs:
-            continue
-        pred = stitch_graphs([preds[i][0] for i in idxs], [dataset.samples[i]['offset'] for i in idxs],
-                             meta['patch_size'], scale, config.MODEL.NUM_OBJ_CLS,
-                             alpha=config.STITCH.ALPHA, score_thresh=config.STITCH.SCORE_THRESH,
-                             nms_iou=config.STITCH.NMS_IOU, wbf_iou=config.STITCH.WBF_IOU,
-                             min_match_size=config.STITCH.MIN_MATCH_SIZE,
-                             remove_isolated=config.STITCH.REMOVE_ISOLATED)
-        gt = {'boxes': np.asarray(plan['boxes'], dtype=np.float64).reshape(-1, 4),
-              'labels': np.asarray(plan['labels'], dtype=np.int64),
-              'edges': np.asarray(plan['edges'], dtype=np.int64).reshape(-1, 3)}
-        evaluators['all'].add(pred, gt)
-        evaluators[plan['subset']].add(pred, gt)
-        if return_graphs:
-            graphs[key] = pred
-    return (evaluators, graphs) if return_graphs else evaluators
+    return pipeline.evaluate_stitched(preds, dataset, config.MODEL.NUM_OBJ_CLS, config.EVAL.IOU_THRESH,
+                                      pipeline.stitch_kwargs_from_config(config.STITCH), return_graphs=return_graphs)

@@ -1,16 +1,18 @@
 """Training of the Relationformer on PID2Graph patches.
 
+Run from the repository root (``DATA.ROOT`` and ``TRAIN.SAVE_PATH`` are relative to it).
+
 Single GPU::
 
-    python train.py --config configs/pid2graph.yaml --exp-name run1
+    python methods/relationformer/train.py --exp-name run1
 
 Multi GPU (one node)::
 
-    torchrun --nproc_per_node 4 train.py --config configs/pid2graph.yaml --exp-name run1
+    torchrun --nproc_per_node 4 methods/relationformer/train.py --exp-name run1
 
 Fine-tuning from a previous run (paper: pre-training on synthetic plans, then fine-tuning)::
 
-    python train.py --config configs/pid2graph.yaml --exp-name ft --pretrain trained_weights/runs/run1/best.pt
+    python methods/relationformer/train.py --exp-name ft --pretrain trained_weights/relationformer/runs/run1/best.pt
 """
 import argparse
 import os
@@ -31,7 +33,7 @@ from util.dist import init_distributed, is_main_process, reduce_mean
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--config', default='configs/pid2graph.yaml')
+    p.add_argument('--config', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'configs', 'pid2graph.yaml'))
     p.add_argument('--exp-name', required=True)
     p.add_argument('-b', '--batch-size', type=int, default=None, help='batch size per GPU')
     p.add_argument('--data-root', default=None)

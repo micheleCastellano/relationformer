@@ -16,3 +16,6 @@ source .venv/bin/activate
 DATA_ROOT=${1:?usage: sbatch scripts/preprocess.slurm /path/to/PID2Graph/Complete [out_dir]}
 OUT=${2:-./data/pid2graph_patches}
 python preprocess.py --data-root "$DATA_ROOT" --out "$OUT" --workers "${SLURM_CPUS_PER_TASK:-8}"
+
+
+# cd /mnt/beegfs/mcastellano/relationformer && sbatch scripts/preprocess.slurm /mnt/beegfs/mcastellano/PID2Graph/Complete
